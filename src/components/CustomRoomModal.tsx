@@ -81,7 +81,8 @@ export function CustomRoomModal({
   }, [initialJoinCode]);
 
   const refreshLists = async () => {
-    const [rList, urls] = await Promise.all([mp.fetchRooms(), mp.fetchLanUrls()]);
+    const addr = serverAddr.trim() || undefined;
+    const [rList, urls] = await Promise.all([mp.fetchRooms(addr), mp.fetchLanUrls(addr)]);
     setRoomsList(rList);
     setLanUrls(urls);
   };

@@ -1,5 +1,5 @@
 {
-  "name": "Project Deadzone — অফলাইন ব্যাটেল রয়্যাল",
+  "name": "Anomah War — অফলাইন ব্যাটেল রয়্যাল",
   "description": "হটস্পট, ওয়াইফাই, ওয়াইফাই ডিরেক্ট ও ব্লুটুথ হাইব্রিড মাল্টিপ্লেয়ারের জন্য হার্ডকোর থ্রিডি লো-পলি ব্যাটেল রয়্যাল প্রোটোটাইপ ও মোবাইল ইঞ্জিন ব্লুপ্রিন্ট।",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

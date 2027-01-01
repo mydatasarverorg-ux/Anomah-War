@@ -532,7 +532,7 @@ export class BattleRoyaleEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.14;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -606,26 +606,26 @@ export class BattleRoyaleEngine {
   }
 
   private setupLighting(): void {
-    this.hemiLight = new THREE.HemisphereLight(0xb6d8e6, 0x564e38, 0.88);
+    this.hemiLight = new THREE.HemisphereLight(0xc2e2f7, 0x5c533c, 0.94);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffecd0, 2.05);
+    this.sunLight = new THREE.DirectionalLight(0xfff0d4, 2.25);
     this.sunLight.position.set(125, 165, 92);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.near = 25;
-    this.sunLight.shadow.camera.far = 480;
-    const d = 180;
+    this.sunLight.shadow.camera.far = 420;
+    const d = 72;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.00045;
-    this.sunLight.shadow.normalBias = 0.03;
+    this.sunLight.shadow.bias = -0.00035;
+    this.sunLight.shadow.normalBias = 0.04;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    const rim = new THREE.DirectionalLight(0x88b4cc, 0.42);
+    const rim = new THREE.DirectionalLight(0x94c2e8, 0.54);
     rim.position.set(-80, 55, -90);
     this.scene.add(rim);
 

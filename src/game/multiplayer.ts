@@ -145,7 +145,9 @@ function normalizeWsUrl(serverAddr?: string): string {
 interface OfflinePeer {
   id: string;
   pc: RTCPeerConnection;
-  dc: RTCDataChannel | null;
+  dc: RTCDataChannel | null; // reliable control channel
+  stateDc: RTCDataChannel | null; // unreliable fast state channel
+  joined?: boolean;
   lastState?: {
     x: number;
     y: number;
@@ -157,9 +159,13 @@ interface OfflinePeer {
   };
 }
 
-const P2P_ICE_CONFIG: RTCConfiguration = {
-  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }],
-};
+function getP2pIceConfig(): RTCConfiguration {
+  // On pure offline hotspot / Bluetooth PAN, external STUN servers only stall ICE gathering.
+  const online = typeof navigator === 'undefined' ? true : navigator.onLine;
+  return online
+    ? { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }] }
+    : { iceServers: [] };
+}
 
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
@@ -176,9 +182,10 @@ export class MultiplayerClient {
   private offlineChatSeq = 1;
   private offlineMemberSeq = 2;
   private offlinePeers = new Map<string, OfflinePeer>();
-  private pendingHostInvite: { id: string; pc: RTCPeerConnection; dc: RTCDataChannel } | null = null;
+  private pendingHostInvites = new Map<string, { id: string; pc: RTCPeerConnection; dc: RTCDataChannel; stateDc: RTCDataChannel }>();
   private clientPc: RTCPeerConnection | null = null;
   private clientDc: RTCDataChannel | null = null;
+  private clientStateDc: RTCDataChannel | null = null;
   private respawnTimers = new Map<string, number>();
 
   constructor(events: MultiplayerEvents) {
@@ -203,17 +210,19 @@ export class MultiplayerClient {
       window.clearTimeout(timer);
     }
     this.respawnTimers.clear();
-    if (this.pendingHostInvite) {
+    for (const pending of this.pendingHostInvites.values()) {
       try {
-        this.pendingHostInvite.dc.close();
-        this.pendingHostInvite.pc.close();
+        pending.stateDc.close();
+        pending.dc.close();
+        pending.pc.close();
       } catch {
         // ignore
       }
-      this.pendingHostInvite = null;
     }
+    this.pendingHostInvites.clear();
     for (const peer of this.offlinePeers.values()) {
       try {
+        peer.stateDc?.close();
         peer.dc?.close();
         peer.pc.close();
       } catch {
@@ -221,13 +230,15 @@ export class MultiplayerClient {
       }
     }
     this.offlinePeers.clear();
-    if (this.clientDc || this.clientPc) {
+    if (this.clientStateDc || this.clientDc || this.clientPc) {
       try {
+        this.clientStateDc?.close();
         this.clientDc?.close();
         this.clientPc?.close();
       } catch {
         // ignore
       }
+      this.clientStateDc = null;
       this.clientDc = null;
       this.clientPc = null;
     }
@@ -380,9 +391,18 @@ export class MultiplayerClient {
     }
   }
 
-  public async fetchRooms(): Promise<RoomSummary[]> {
+  private httpBase(serverAddr?: string): string {
+    const clean = (serverAddr ?? '').trim().replace(/\/$/, '');
+    if (!clean) return '';
+    if (clean.startsWith('http://') || clean.startsWith('https://')) return clean;
+    if (clean.startsWith('wss://')) return `https://${clean.slice(6).replace(/\/ws$/, '')}`;
+    if (clean.startsWith('ws://')) return `http://${clean.slice(5).replace(/\/ws$/, '')}`;
+    return `http://${clean}`;
+  }
+
+  public async fetchRooms(serverAddr?: string): Promise<RoomSummary[]> {
     try {
-      const res = await fetch('/api/rooms');
+      const res = await fetch(`${this.httpBase(serverAddr)}/api/rooms`);
       if (!res.ok) return [];
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) return [];
@@ -393,9 +413,9 @@ export class MultiplayerClient {
     }
   }
 
-  public async fetchLanUrls(): Promise<string[]> {
+  public async fetchLanUrls(serverAddr?: string): Promise<string[]> {
     try {
-      const res = await fetch('/api/lan-info');
+      const res = await fetch(`${this.httpBase(serverAddr)}/api/lan-info`);
       if (!res.ok) return [];
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) return [];
@@ -479,7 +499,7 @@ export class MultiplayerClient {
     );
   }
 
-  // ===== SERVERLESS OFFLINE HOTSPOT / BLUETOOTH PAN / P2P (WebRTC DataChannel) =====
+  // ===== SERVERLESS OFFLINE HOTSPOT / BLUETOOTH PAN / P2P (WebRTC Dual DataChannel) =====
   public async createOfflineInvite(): Promise<string> {
     if (!this.isOfflineMode || this.offlineRole !== 'host' || !this.room) {
       throw new Error('অফলাইন হোস্ট রুম চালু নেই');
@@ -487,25 +507,33 @@ export class MultiplayerClient {
     if (typeof RTCPeerConnection === 'undefined') {
       throw new Error('এই ডিভাইসে সরাসরি P2P সাপোর্ট নেই');
     }
-    if (this.pendingHostInvite) {
-      try {
-        this.pendingHostInvite.dc.close();
-        this.pendingHostInvite.pc.close();
-      } catch {
-        // ignore
+    // Keep up to 8 concurrent pending invites so inviting Friend #2 does not drop Friend #1
+    if (this.pendingHostInvites.size >= 8) {
+      const oldestKey = this.pendingHostInvites.keys().next().value;
+      if (oldestKey) {
+        const old = this.pendingHostInvites.get(oldestKey);
+        try {
+          old?.stateDc.close();
+          old?.dc.close();
+          old?.pc.close();
+        } catch {
+          // ignore
+        }
+        this.pendingHostInvites.delete(oldestKey);
       }
-      this.pendingHostInvite = null;
     }
     const id = `peer_${this.offlineMemberSeq++}`;
-    const pc = new RTCPeerConnection(P2P_ICE_CONFIG);
-    const dc = pc.createDataChannel('anomah_game', { ordered: false, maxRetransmits: 0 });
-    this.pendingHostInvite = { id, pc, dc };
+    const pc = new RTCPeerConnection(getP2pIceConfig());
+    const dc = pc.createDataChannel('anomah_reliable', { ordered: true });
+    const stateDc = pc.createDataChannel('anomah_state', { ordered: false, maxRetransmits: 0 });
+    this.pendingHostInvites.set(id, { id, pc, dc, stateDc });
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, 1400);
+    await waitForIceGathering(pc, typeof navigator !== 'undefined' && !navigator.onLine ? 650 : 1200);
 
     return encodeToken('AW1:', {
+      id,
       sdp: pc.localDescription?.sdp ?? offer.sdp,
       code: this.room.code,
       mapId: this.room.mapId,
@@ -520,9 +548,9 @@ export class MultiplayerClient {
     if (typeof RTCPeerConnection === 'undefined') {
       throw new Error('এই ডিভাইসে সরাসরি P2P সাপোর্ট নেই');
     }
-    let decoded: { sdp: string; code?: string };
+    let decoded: { id?: string; sdp: string; code?: string };
     try {
-      decoded = decodeToken<{ sdp: string; code?: string }>(offerToken, 'AW1:');
+      decoded = decodeToken<{ id?: string; sdp: string; code?: string }>(offerToken, 'AW1:');
     } catch {
       throw new Error('সঠিক অফলাইন ইনভাইট কোড (AW1:...) দিন');
     }
@@ -531,39 +559,45 @@ export class MultiplayerClient {
     this.isOfflineMode = true;
     this.offlineRole = 'client';
 
-    const pc = new RTCPeerConnection(P2P_ICE_CONFIG);
+    const pc = new RTCPeerConnection(getP2pIceConfig());
     this.clientPc = pc;
 
+    const handleDisconnect = () => {
+      if (this.offlineRole === 'client') {
+        this.events.onError?.('হোস্টের সাথে অফলাইন কানেকশন বিচ্ছিন্ন হয়েছে।');
+        this.leaveRoom();
+      }
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+        handleDisconnect();
+      }
+    };
+
     pc.ondatachannel = (ev) => {
-      const dc = ev.channel;
-      this.clientDc = dc;
-      dc.onopen = () => {
-        dc.send(
-          JSON.stringify({
-            type: 'p2p_hello',
-            name: opts.name.trim() || 'বন্ধু',
-            characterId: opts.characterId,
-            password: opts.password?.trim() || '',
-          }),
-        );
-      };
-      dc.onmessage = (msgEv) => {
+      const ch = ev.channel;
+      if (ch.label === 'anomah_state') {
+        this.clientStateDc = ch;
+        ch.onmessage = (msgEv) => {
+          this.handleServerMessage(String(msgEv.data));
+        };
+        return;
+      }
+      // reliable control channel (also fallback for legacy single-channel peers)
+      this.clientDc = ch;
+      ch.onmessage = (msgEv) => {
         this.handleServerMessage(String(msgEv.data));
       };
-      dc.onclose = () => {
-        if (this.offlineRole === 'client') {
-          this.events.onError?.('হোস্টের সাথে অফলাইন কানেকশন বিচ্ছিন্ন হয়েছে।');
-          this.leaveRoom();
-        }
-      };
+      ch.onclose = handleDisconnect;
     };
 
     await pc.setRemoteDescription({ type: 'offer', sdp: decoded.sdp });
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    await waitForIceGathering(pc);
+    await waitForIceGathering(pc, typeof navigator !== 'undefined' && !navigator.onLine ? 650 : 1200);
 
     return encodeToken('AW2:', {
+      id: decoded.id,
       sdp: pc.localDescription?.sdp ?? answer.sdp,
       name: opts.name.trim() || 'বন্ধু',
       characterId: opts.characterId,
@@ -575,11 +609,10 @@ export class MultiplayerClient {
     if (!this.isOfflineMode || this.offlineRole !== 'host' || !this.room) {
       throw new Error('অফলাইন হোস্ট রুম চালু নেই');
     }
-    const pending = this.pendingHostInvite;
-    if (!pending) {
+    if (this.pendingHostInvites.size === 0) {
       throw new Error('প্রথমে বন্ধুর জন্য ইনভাইট কোড (AW1) তৈরি করুন');
     }
-    let decoded: { sdp: string; name?: string; characterId?: CharacterId; password?: string };
+    let decoded: { id?: string; sdp: string; name?: string; characterId?: CharacterId; password?: string };
     try {
       decoded = decodeToken(answerToken, 'AW2:');
     } catch {
@@ -590,13 +623,39 @@ export class MultiplayerClient {
       throw new Error('বন্ধুর দেওয়া রুম পাসওয়ার্ড সঠিক নয়');
     }
 
-    const { id, pc, dc } = pending;
-    this.pendingHostInvite = null;
-    const peer: OfflinePeer = { id, pc, dc };
+    const pending =
+      (decoded.id && this.pendingHostInvites.get(decoded.id)) ||
+      this.pendingHostInvites.values().next().value;
+    if (!pending) {
+      throw new Error('এই Reply কোডের সাথে মিলে এমন কোনো ইনভাইট পাওয়া যায়নি');
+    }
+
+    const { id, pc, dc, stateDc } = pending;
+    this.pendingHostInvites.delete(id);
+    const peer: OfflinePeer = { id, pc, dc, stateDc, joined: false };
     this.offlinePeers.set(id, peer);
 
+    const dropPeer = () => {
+      if (!this.offlinePeers.has(id)) return;
+      this.offlinePeers.delete(id);
+      try {
+        stateDc.close();
+        dc.close();
+        pc.close();
+      } catch {
+        // ignore
+      }
+      if (this.room) {
+        this.room.members = this.room.members.filter((m) => m.id !== id);
+        this.events.onPlayerLeft?.(id);
+        this.broadcastOffline({ type: 'player_left', id });
+        this.syncOfflineRoom();
+      }
+    };
+
     const joinPeerMember = (name: string, characterId: CharacterId) => {
-      if (!this.room) return;
+      if (!this.room || peer.joined) return;
+      peer.joined = true;
       if (!this.room.members.some((m) => m.id === id)) {
         const blueCount = this.room.members.filter((m) => m.team === 0).length;
         const redCount = this.room.members.filter((m) => m.team === 1).length;
@@ -614,8 +673,16 @@ export class MultiplayerClient {
           alive: true,
         });
       }
-      dc.send(JSON.stringify({ type: 'joined', playerId: id, room: this.cloneRoom() }));
+      if (dc.readyState === 'open') {
+        dc.send(JSON.stringify({ type: 'joined', playerId: id, room: this.cloneRoom() }));
+      }
       this.syncOfflineRoom();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+        dropPeer();
+      }
     };
 
     dc.onopen = () => {
@@ -624,26 +691,22 @@ export class MultiplayerClient {
     dc.onmessage = (ev) => {
       this.handleOfflineHostMessage(id, String(ev.data));
     };
-    dc.onclose = () => {
-      this.offlinePeers.delete(id);
-      if (this.room) {
-        this.room.members = this.room.members.filter((m) => m.id !== id);
-        this.events.onPlayerLeft?.(id);
-        this.broadcastOffline({ type: 'player_left', id });
-        this.syncOfflineRoom();
-      }
+    stateDc.onmessage = (ev) => {
+      this.handleOfflineHostMessage(id, String(ev.data));
     };
+    dc.onclose = dropPeer;
 
     await pc.setRemoteDescription({ type: 'answer', sdp: decoded.sdp });
   }
 
-  private broadcastOffline(payload: Record<string, unknown>, excludePeerId?: string): void {
+  private broadcastOffline(payload: Record<string, unknown>, excludePeerId?: string, unreliable = false): void {
     const raw = JSON.stringify(payload);
     for (const [pid, peer] of this.offlinePeers.entries()) {
       if (pid === excludePeerId) continue;
-      if (peer.dc && peer.dc.readyState === 'open') {
+      const ch = unreliable && peer.stateDc?.readyState === 'open' ? peer.stateDc : peer.dc;
+      if (ch && ch.readyState === 'open') {
         try {
-          peer.dc.send(raw);
+          ch.send(raw);
         } catch {
           // ignore
         }
@@ -711,7 +774,7 @@ export class MultiplayerClient {
         characterId: member.characterId,
       };
       this.events.onRemoteState?.(stateUpdate);
-      this.broadcastOffline({ type: 'remote_state', state: stateUpdate }, senderId);
+      this.broadcastOffline({ type: 'remote_state', state: stateUpdate }, senderId, true);
     } else if (type === 'player_fire') {
       const firePayload = {
         type: 'remote_fire',
@@ -743,7 +806,7 @@ export class MultiplayerClient {
     if (!attacker || !target || !target.alive || attacker.team === target.team) return;
 
     const baseDmg = WEAPON_DAMAGE[weaponId] ?? 25;
-    const dmg = Math.round(baseDmg * (isHeadshot ? 1.8 : 1.0));
+    const dmg = Math.round(baseDmg * (isHeadshot ? 1.85 : 1.0));
     target.hp = Math.max(0, target.hp - dmg);
 
     if (target.id === this.playerId) {
@@ -800,8 +863,14 @@ export class MultiplayerClient {
         const respPayload = { type: 'player_respawned', id: target.id, spawn };
         this.events.onPlayerRespawned?.({ id: target.id, spawn });
         this.broadcastOffline(respPayload);
-      }, 3000);
+      }, 3500);
       this.respawnTimers.set(target.id, tId);
+    }
+  }
+
+  private sendWs(payload: unknown): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
     }
   }
 
@@ -814,9 +883,7 @@ export class MultiplayerClient {
       this.events.onReturnedLobby?.();
       return;
     }
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'leave_room' }));
-    }
+    this.sendWs({ type: 'leave_room' });
     this.room = null;
     this.playerId = null;
     this.events.onRoomUpdate?.(null, null);
@@ -835,7 +902,7 @@ export class MultiplayerClient {
       }
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'switch_team', team }));
+    this.sendWs({ type: 'switch_team', team });
   }
 
   public toggleReady(): void {
@@ -851,7 +918,7 @@ export class MultiplayerClient {
       }
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'toggle_ready' }));
+    this.sendWs({ type: 'toggle_ready' });
   }
 
   public updateConfig(partial: { mapId?: MapId; includeBots?: boolean; targetKills?: number }): void {
@@ -862,7 +929,7 @@ export class MultiplayerClient {
       this.syncOfflineRoom();
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'update_config', ...partial }));
+    this.sendWs({ type: 'update_config', ...partial });
   }
 
   public kickPlayer(targetId: string): void {
@@ -872,6 +939,7 @@ export class MultiplayerClient {
       if (peer) {
         try {
           peer.dc?.send(JSON.stringify({ type: 'kicked', message: 'হোস্ট আপনাকে রুম থেকে সরিয়ে দিয়েছেন।' }));
+          peer.stateDc?.close();
           peer.dc?.close();
           peer.pc.close();
         } catch {
@@ -884,7 +952,7 @@ export class MultiplayerClient {
       this.syncOfflineRoom();
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'kick_player', targetId }));
+    this.sendWs({ type: 'kick_player', targetId });
   }
 
   public sendChat(text: string): void {
@@ -906,7 +974,7 @@ export class MultiplayerClient {
       }
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'chat', text }));
+    this.sendWs({ type: 'chat', text });
   }
 
   public startMatch(): void {
@@ -938,7 +1006,7 @@ export class MultiplayerClient {
       this.events.onMatchStarted?.(snap, hostSpawn);
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'start_match' }));
+    this.sendWs({ type: 'start_match' });
   }
 
   public returnLobby(): void {
@@ -956,7 +1024,7 @@ export class MultiplayerClient {
       this.broadcastOffline({ type: 'returned_lobby' });
       return;
     }
-    this.ws?.send(JSON.stringify({ type: 'return_lobby' }));
+    this.sendWs({ type: 'return_lobby' });
   }
 
   public sendState(state: {
@@ -986,15 +1054,17 @@ export class MultiplayerClient {
           name: me.name,
           characterId: me.characterId,
         };
-        this.broadcastOffline({ type: 'remote_state', state: remoteState });
-      } else if (this.clientDc?.readyState === 'open') {
-        this.clientDc.send(JSON.stringify({ type: 'player_state', ...state }));
+        this.broadcastOffline({ type: 'remote_state', state: remoteState }, undefined, true);
+      } else {
+        const ch = this.clientStateDc?.readyState === 'open' ? this.clientStateDc : this.clientDc;
+        if (ch?.readyState === 'open') {
+          ch.send(JSON.stringify({ type: 'player_state', ...state }));
+        }
       }
       return;
     }
 
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({ type: 'player_state', ...state }));
+    this.sendWs({ type: 'player_state', ...state });
   }
 
   public sendFire(data: {

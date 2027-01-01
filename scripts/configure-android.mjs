@@ -25,9 +25,23 @@ if (!manifest.includes('android:hardwareAccelerated')) {
   );
 }
 
+if (!manifest.includes('android:usesCleartextTraffic')) {
+  manifest = manifest.replace(
+    /<application\b/,
+    '<application\n        android:usesCleartextTraffic="true"',
+  );
+}
+
 const neededPermissions = [
   'android.permission.INTERNET',
   'android.permission.ACCESS_NETWORK_STATE',
+  'android.permission.ACCESS_WIFI_STATE',
+  'android.permission.CHANGE_WIFI_STATE',
+  'android.permission.BLUETOOTH',
+  'android.permission.BLUETOOTH_ADMIN',
+  'android.permission.BLUETOOTH_CONNECT',
+  'android.permission.BLUETOOTH_SCAN',
+  'android.permission.NEARBY_WIFI_DEVICES',
   'android.permission.WAKE_LOCK',
 ];
 
